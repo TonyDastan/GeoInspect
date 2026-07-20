@@ -1,0 +1,135 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: postgis/postgis:15-3.3
+    container_name: geoinspect_postgres_prod
+    environment:
+      POSTGRES_USER: geoinspect_admin
+      POSTGRES_PASSWORD: geoinspect_prod_password
+      POSTGRES_DB: geoinspect_prod_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_prod_data:/var/lib/postgresql/data
+    networks:
+      - geoinspect_prod_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U geoinspect_admin -d geoinspect_prod_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: geoinspect_redis_prod
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_prod_data:/data
+    networks:
+      - geoinspect_prod_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio:RELEASE.2023-05-18T00-05-36Z
+    container_name: geoinspect_minio_prod
+    environment:
+      MINIO_ROOT_USER: geoinspect_prod_admin
+      MINIO_ROOT_PASSWORD: geoinspect_prod_admin_password
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_prod_data:/data
+    command: server /data --console-address ":9001"
+    networks:
+      - geoinspect_prod_net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  createbuckets:
+    image: minio/mc:RELEASE.2023-05-18T16-59-00Z
+    container_name: geoinspect_minio_buckets_prod
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      /usr/bin/mc alias set localminio http://minio:9000 geoinspect_prod_admin geoinspect_prod_admin_password;
+      /usr/bin/mc mb -p localminio/geoinspect-photos;
+      /usr/bin/mc mb -p localminio/geoinspect-voice-notes;
+      /usr/bin/mc mb -p localminio/geoinspect-reports;
+      /usr/bin/mc anonymous set public localminio/geoinspect-photos;
+      /usr/bin/mc anonymous set public localminio/geoinspect-voice-notes;
+      exit 0;
+      "
+    networks:
+      - geoinspect_prod_net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.prod
+    container_name: geoinspect_backend_prod
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - DATABASE_HOST=postgres
+      - DATABASE_PORT=5432
+      - DATABASE_USERNAME=geoinspect_admin
+      - DATABASE_PASSWORD=geoinspect_prod_password
+      - DATABASE_NAME=geoinspect_prod_db
+      - DATABASE_SYNCHRONIZE=true
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - MINIO_ENDPOINT=minio
+      - MINIO_PORT=9000
+      - MINIO_ACCESS_KEY=geoinspect_prod_admin
+      - MINIO_SECRET_KEY=geoinspect_prod_admin_password
+      - MINIO_USE_SSL=false
+      - MINIO_BUCKET_PHOTOS=geoinspect-photos
+      - MINIO_BUCKET_VOICE_NOTES=geoinspect-voice-notes
+      - JWT_SECRET=production_jwt_secret_token_12345
+      - JWT_EXPIRATION=24h
+    networks:
+      - geoinspect_prod_net
+
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile.prod
+    container_name: geoinspect_dashboard_prod
+    depends_on:
+      - backend
+    ports:
+      - "8080:80"
+    networks:
+      - geoinspect_prod_net
+
+networks:
+  geoinspect_prod_net:
+    driver: bridge
+
+volumes:
+  postgres_prod_data:
+    driver: local
+  redis_prod_data:
+    driver: local
+  minio_prod_data:
+    driver: local

@@ -1,0 +1,159 @@
+# ============================================================
+#  GeoInspect Monorepo — .gitignore
+#  Covers: Backend (NestJS), Dashboard (React/Vite), Mobile (Flutter)
+# ============================================================
+
+# ── OS & Editor ─────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/settings.json
+.vscode/.ropeproject
+
+# ── Node / npm / yarn ───────────────────────────────────────
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+
+# Keep package.json and package-lock only at root level for lockfile
+# (remove the line above if you want to commit lockfiles)
+
+# ── Backend (NestJS) ────────────────────────────────────────
+backend/dist/
+backend/build/
+backend/.env
+backend/.env.local
+backend/.env.*.local
+backend/node_modules/
+backend/coverage/
+backend/*.log
+backend/logs/
+backend/uploads/
+backend/media/
+
+# ── Dashboard (React / Vite) ────────────────────────────────
+dashboard/dist/
+dashboard/build/
+dashboard/.env
+dashboard/.env.local
+dashboard/.env.*.local
+dashboard/node_modules/
+dashboard/coverage/
+dashboard/*.log
+
+# ── Flutter / Dart ──────────────────────────────────────────
+# Build outputs
+mobile/build/
+mobile/.dart_tool/
+mobile/.flutter-plugins
+mobile/.flutter-plugins-dependencies
+
+# Generated files (regenerate with `flutter pub get` / `dart run build_runner build`)
+mobile/**/*.g.dart
+mobile/**/*.freezed.dart
+mobile/**/*.mocks.dart
+mobile/**/*.pb.dart
+mobile/**/*.pbenum.dart
+mobile/**/*.pbserver.dart
+mobile/**/*.pbgrpc.dart
+mobile/**/*.pbjson.dart
+
+# Flutter local engine & tool cache
+mobile/.pub-cache/
+mobile/.pub/
+mobile/pubspec.lock
+
+# Compiled Dart files
+mobile/**/*.dart.js
+mobile/**/*.dart.js.deps
+mobile/**/*.dart.js.map
+
+# iOS build artifacts
+mobile/ios/Flutter/flutter_export_environment.sh
+mobile/ios/Flutter/Generated.xcconfig
+mobile/ios/Flutter/ephemeral/
+mobile/ios/Pods/
+mobile/ios/.symlinks/
+mobile/ios/Runner.xcworkspace/xcuserdata/
+mobile/ios/Runner/GeneratedPluginRegistrant.h
+mobile/ios/Runner/GeneratedPluginRegistrant.m
+
+# Android build artifacts
+mobile/android/.gradle/
+mobile/android/local.properties
+mobile/android/key.properties
+mobile/android/app/google-services.json
+mobile/android/gradle-wrapper.jar
+mobile/android/app/debug.keystore
+mobile/android/app/release.keystore
+mobile/android/captures/
+mobile/android/gradlew
+mobile/android/gradlew.bat
+mobile/android/.idea/
+mobile/android/app/src/debug/
+mobile/android/app/src/profile/
+mobile/android/**/.gitignore
+
+# Windows desktop build artifacts
+mobile/windows/flutter/generated_plugins.cmake
+mobile/windows/flutter/generated_plugin_registrant.h
+mobile/windows/flutter/generated_plugin_registrant.cc
+mobile/windows/flutter/ephemeral/
+
+# macOS desktop build artifacts
+mobile/macos/Flutter/GeneratedPluginRegistrant.swift
+mobile/macos/Flutter/ephemeral/
+mobile/macos/Pods/
+
+# Linux desktop build artifacts
+mobile/linux/flutter/generated_plugins.cmake
+mobile/linux/flutter/generated_plugin_registrant.h
+mobile/linux/flutter/generated_plugin_registrant.cc
+mobile/linux/flutter/ephemeral/
+
+# Offline SQLite database files (device-specific, should not be committed)
+mobile/**/*.db
+mobile/**/*.db-wal
+mobile/**/*.db-shm
+mobile/**/*.sqlite
+
+# Local map tile cache
+mobile/assets/tiles/
+maps/
+
+# ── Secrets & Credentials ───────────────────────────────────
+.env
+.env.local
+.env.production
+.env.staging
+*.pem
+*.key
+*.p12
+*.cer
+*.cert
+*.pfx
+google-services.json
+GoogleService-Info.plist
+
+# ── Logs & Temp Files ───────────────────────────────────────
+*.log
+logs/
+tmp/
+temp/
+.cache/
+.temp/
+
+# ── CI / Deployment ─────────────────────────────────────────
+.terraform/
+*.tfstate
+*.tfstate.backup
