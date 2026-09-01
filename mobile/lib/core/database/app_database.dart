@@ -139,6 +139,26 @@ class LocalGpsPoints extends Table {
   BoolColumn get isSynced => boolean().withDefault(const Constant(false))();
 }
 
+// 8. Tasks Table (Assigned Field Operations Tasks)
+class LocalTasks extends Table {
+  TextColumn get id => text()();
+  TextColumn get projectId => text()();
+  TextColumn get assignedToUserId => text()();
+  TextColumn get title => text()();
+  TextColumn get description => text().nullable()();
+  TextColumn get taskType => text().withDefault(const Constant('inspection'))();
+  TextColumn get assetId => text().nullable()();
+  TextColumn get priority => text().withDefault(const Constant('normal'))();
+  TextColumn get status => text().withDefault(const Constant('pending'))();
+  DateTimeColumn get dueDate => dateTime().nullable()();
+  TextColumn get notes => text().nullable()();
+  BoolColumn get isSynced => boolean().withDefault(const Constant(true))();
+  DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
 @DriftDatabase(tables: [
   Projects,
   LocalAssets,
@@ -147,6 +167,7 @@ class LocalGpsPoints extends Table {
   LocalPhotos,
   LocalVoiceNotes,
   LocalGpsPoints,
+  LocalTasks,
 ])
 class AppDatabase extends _$AppDatabase {
   AppDatabase() : super(createDatabaseConnection());
@@ -163,13 +184,15 @@ class AppDatabase extends _$AppDatabase {
     });
   }
 
-  /// Clears only server-replicated cache (Projects).
+  /// Clears only server-replicated cache (Projects and Tasks).
   /// NEVER touches LocalAssets, LocalInspections, LocalPhotos,
   /// LocalVoiceNotes, LocalGpsPoints, or LocalSurveyResponses —
   /// those contain offline work that must survive logout until synced.
   Future<void> clearServerCachedData() async {
     await transaction(() async {
       await delete(projects).go();
+      await delete(localTasks).go();
     });
   }
 }
+

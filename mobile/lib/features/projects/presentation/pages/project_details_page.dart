@@ -1,15 +1,18 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:drift/drift.dart' hide Column;
+import 'package:geolocator/geolocator.dart';
 import '../../../../core/database/app_database.dart';
 import '../../../../core/database/database_provider.dart';
 import '../../../assets/presentation/pages/asset_registration_page.dart';
 import '../../../inspections/presentation/pages/inspection_wizard_page.dart';
 import '../../../../core/utils/map_tile_manager.dart';
 import '../../../../core/utils/local_with_fallback_tile_provider.dart';
+import '../../../../core/utils/live_location_puck.dart';
 import '../../../sync/presentation/providers/track_provider.dart';
 import '../../../sync/presentation/providers/sync_provider.dart';
 
@@ -32,6 +35,13 @@ class _ProjectDetailsPageState extends ConsumerState<ProjectDetailsPage> {
   bool _loadingAssets = true;
   bool _isMapExpanded = false;
   int _selectedTab = 0; // 0 for Assets, 1 for Reports
+  String _assetTypeFilter = 'ALL';
+
+  // Live Real-Time GPS Tracking State (Google Maps / Bolt style)
+  Position? _livePosition;
+  double _liveHeading = 0.0;
+  bool _isFollowingGps = false;
+  StreamSubscription<Position>? _livePositionSub;
 
   // Offline maps status
   bool _hasOfflineMap = false;
@@ -47,6 +57,63 @@ class _ProjectDetailsPageState extends ConsumerState<ProjectDetailsPage> {
     _loadLocalAssets();
     _loadGpsTrackPoints();
     _checkOfflineMapStatus();
+    _startLiveGpsStream();
+  }
+
+  @override
+  void dispose() {
+    _livePositionSub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _startLiveGpsStream() async {
+    try {
+      bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!serviceEnabled) return;
+
+      LocationPermission permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+        if (permission == LocationPermission.denied) return;
+      }
+      if (permission == LocationPermission.deniedForever) return;
+
+      // Get initial position quickly
+      final initial = await Geolocator.getLastKnownPosition() ?? await Geolocator.getCurrentPosition();
+      if (mounted) {
+        setState(() {
+          _livePosition = initial;
+          _liveHeading = initial.heading;
+        });
+      }
+
+      // Start high-frequency live stream
+      _livePositionSub = Geolocator.getPositionStream(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          distanceFilter: 1, // 1 meter sensitivity
+        ),
+      ).listen((pos) {
+        if (mounted) {
+          setState(() {
+            _livePosition = pos;
+            if (pos.heading > 0) _liveHeading = pos.heading;
+          });
+
+          // Auto-follow mode
+          if (_isFollowingGps) {
+            try {
+              _mapController.move(
+                LatLng(pos.latitude, pos.longitude),
+                _mapController.camera.zoom,
+              );
+            } catch (_) {}
+          }
+        }
+      });
+    } catch (e) {
+      debugPrint('Live GPS stream error: $e');
+    }
   }
 
   Future<void> _checkOfflineMapStatus() async {
@@ -215,6 +282,61 @@ class _ProjectDetailsPageState extends ConsumerState<ProjectDetailsPage> {
       });
     } catch (e) {
       debugPrint('Error loading GPS tracks: $e');
+    }
+  }
+
+  Widget _buildFilterChip(String filterKey, String label) {
+    final isSelected = _assetTypeFilter == filterKey;
+    return GestureDetector(
+      onTap: () => setState(() => _assetTypeFilter = filterKey),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: isSelected ? const Color(0xFF0F172A) : const Color(0xFFF1F5F9),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: isSelected ? const Color(0xFF0F172A) : const Color(0xFFE2E8F0),
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+            color: isSelected ? Colors.white : const Color(0xFF475569),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Color _getConditionBgColor(String? condition) {
+    switch (condition?.toLowerCase()) {
+      case 'good':
+        return const Color(0xFFECFDF5);
+      case 'fair':
+        return const Color(0xFFFEF3C7);
+      case 'poor':
+        return const Color(0xFFFFEDD5);
+      case 'critical':
+        return const Color(0xFFFEE2E2);
+      default:
+        return const Color(0xFFF1F5F9);
+    }
+  }
+
+  Color _getConditionTextColor(String? condition) {
+    switch (condition?.toLowerCase()) {
+      case 'good':
+        return const Color(0xFF047857);
+      case 'fair':
+        return const Color(0xFFB45309);
+      case 'poor':
+        return const Color(0xFFC2410C);
+      case 'critical':
+        return const Color(0xFFB91C1C);
+      default:
+        return const Color(0xFF475569);
     }
   }
 
@@ -464,30 +586,149 @@ class _ProjectDetailsPageState extends ConsumerState<ProjectDetailsPage> {
                             ),
                           ],
                         ),
-                      MarkerLayer(markers: assetMarkers),
+                      // Live GPS Accuracy Halo Circle (Google Maps / Bolt style)
+                      if (_livePosition != null)
+                        CircleLayer(
+                          circles: [
+                            CircleMarker(
+                              point: LatLng(_livePosition!.latitude, _livePosition!.longitude),
+                              radius: _livePosition!.accuracy > 0 ? _livePosition!.accuracy : 8,
+                              useRadiusInMeter: true,
+                              color: const Color(0xFF2563EB).withOpacity(0.14),
+                              borderColor: const Color(0xFF2563EB).withOpacity(0.4),
+                              borderStrokeWidth: 1.5,
+                            ),
+                          ],
+                        ),
+                      MarkerLayer(
+                        markers: [
+                          ...assetMarkers,
+                          // Live Location Puck Marker
+                          if (_livePosition != null)
+                            Marker(
+                              point: LatLng(_livePosition!.latitude, _livePosition!.longitude),
+                              width: 56,
+                              height: 56,
+                              child: LiveLocationPuck(
+                                heading: _liveHeading,
+                                size: 26,
+                              ),
+                            ),
+                        ],
+                      ),
                     ],
                   ),
+
+                  // Top-Right Map Controls (Fullscreen + Live Follow Mode)
                   Positioned(
                     top: 12,
                     right: 12,
-                    child: CircleAvatar(
-                      radius: 18,
-                      backgroundColor: Colors.white.withOpacity(0.9),
-                      child: IconButton(
-                        iconSize: 18,
-                        padding: EdgeInsets.zero,
-                        icon: Icon(
-                          _isMapExpanded ? Icons.fullscreen_exit : Icons.fullscreen,
-                          color: const Color(0xFF0F172A),
+                    child: Column(
+                      children: [
+                        CircleAvatar(
+                          radius: 18,
+                          backgroundColor: Colors.white.withOpacity(0.95),
+                          child: IconButton(
+                            iconSize: 18,
+                            padding: EdgeInsets.zero,
+                            icon: Icon(
+                              _isMapExpanded ? Icons.fullscreen_exit : Icons.fullscreen,
+                              color: const Color(0xFF0F172A),
+                            ),
+                            onPressed: () {
+                              setState(() {
+                                _isMapExpanded = !_isMapExpanded;
+                              });
+                            },
+                          ),
                         ),
-                        onPressed: () {
+                      ],
+                    ),
+                  ),
+
+                  // Bottom-Right "My Location" Recenter FAB (Google Maps / Bolt style)
+                  Positioned(
+                    bottom: 12,
+                    right: 12,
+                    child: FloatingActionButton.small(
+                      heroTag: 'recenter_project_map',
+                      elevation: 3,
+                      backgroundColor: _isFollowingGps ? const Color(0xFF2563EB) : Colors.white,
+                      foregroundColor: _isFollowingGps ? Colors.white : const Color(0xFF0F172A),
+                      onPressed: () {
+                        if (_livePosition != null) {
+                          _mapController.move(
+                            LatLng(_livePosition!.latitude, _livePosition!.longitude),
+                            16.5,
+                          );
                           setState(() {
-                            _isMapExpanded = !_isMapExpanded;
+                            _isFollowingGps = !_isFollowingGps;
                           });
-                        },
+                          ScaffoldMessenger.of(context).hideCurrentSnackBar();
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              duration: const Duration(seconds: 2),
+                              content: Text(_isFollowingGps ? 'Auto-following live GPS' : 'Centered on live position'),
+                            ),
+                          );
+                        } else {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('Acquiring live GPS fix...')),
+                          );
+                        }
+                      },
+                      child: Icon(
+                        _isFollowingGps ? Icons.my_location : Icons.location_searching,
+                        size: 20,
                       ),
                     ),
                   ),
+
+                  // Bottom-Left Live GPS Accuracy HUD Pill
+                  if (_livePosition != null)
+                    Positioned(
+                      bottom: 12,
+                      left: 12,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF0F172A).withOpacity(0.85),
+                          borderRadius: BorderRadius.circular(20),
+                          boxShadow: const [
+                            BoxShadow(color: Colors.black26, blurRadius: 4, offset: Offset(0, 1)),
+                          ],
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 8,
+                              height: 8,
+                              decoration: const BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: Color(0xFF10B981), // Live active pulse green
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              'Live GPS: ±${_livePosition!.accuracy.toStringAsFixed(1)}m',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            if (_livePosition!.altitude > 0) ...[
+                              const SizedBox(width: 4),
+                              Text(
+                                '• ${_livePosition!.altitude.toStringAsFixed(0)}m',
+                                style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 10.5),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -757,66 +998,184 @@ class _ProjectDetailsPageState extends ConsumerState<ProjectDetailsPage> {
 
             // Tab 0: Registered Assets List
             if (_selectedTab == 0) ...[
-              if (_projectAssets.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.all(24.0),
-                  child: Center(
-                    child: Text(
-                      'No assets registered for this project yet.',
-                      style: TextStyle(color: Colors.grey, fontSize: 13, fontStyle: FontStyle.italic),
-                    ),
+              // Asset Type Filter Chips
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      _buildFilterChip('ALL', 'All (${_projectAssets.length})'),
+                      const SizedBox(width: 8),
+                      _buildFilterChip('POLE', 'Poles (${_projectAssets.where((a) => a.assetTypeCode.toUpperCase() == 'POLE').length})'),
+                      const SizedBox(width: 8),
+                      _buildFilterChip('TRANSFORMER', 'Transformers (${_projectAssets.where((a) => a.assetTypeCode.toUpperCase() == 'TRANSFORMER').length})'),
+                      const SizedBox(width: 8),
+                      _buildFilterChip('OTHER', 'Other (${_projectAssets.where((a) => !['POLE', 'TRANSFORMER'].contains(a.assetTypeCode.toUpperCase())).length})'),
+                    ],
                   ),
-                )
-              else
-                ListView.builder(
+                ),
+              ),
+
+              const SizedBox(height: 10),
+
+              // Filtered asset list
+              Builder(builder: (ctx) {
+                final filtered = _projectAssets.where((asset) {
+                  if (_assetTypeFilter == 'ALL') return true;
+                  if (_assetTypeFilter == 'OTHER') {
+                    return !['POLE', 'TRANSFORMER'].contains(asset.assetTypeCode.toUpperCase());
+                  }
+                  return asset.assetTypeCode.toUpperCase() == _assetTypeFilter;
+                }).toList();
+
+                if (filtered.isEmpty) {
+                  return const Padding(
+                    padding: EdgeInsets.all(24.0),
+                    child: Center(
+                      child: Text(
+                        'No assets matching filter in this project.',
+                        style: TextStyle(color: Colors.grey, fontSize: 13, fontStyle: FontStyle.italic),
+                      ),
+                    ),
+                  );
+                }
+
+                return ListView.separated(
                   shrinkWrap: true,
                   physics: const NeverScrollableScrollPhysics(),
-                  itemCount: _projectAssets.length,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  itemCount: filtered.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 10),
                   itemBuilder: (context, index) {
-                    final asset = _projectAssets[index];
-                    return ListTile(
-                      leading: CircleAvatar(
-                        backgroundColor: _getAssetColor(asset.assetTypeCode).withOpacity(0.2),
-                        child: Icon(Icons.bolt, color: _getAssetColor(asset.assetTypeCode)),
-                      ),
-                      title: Text(asset.name ?? 'Asset'),
-                      subtitle: Text('Code: ${asset.assetCode} · Status: ${asset.status}'),
-                      trailing: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: asset.isSynced ? const Color(0xFFECFDF5) : const Color(0xFFFEF3C7),
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(
-                            color: asset.isSynced ? const Color(0xFF10B981) : const Color(0xFFF59E0B),
-                            width: 0.5,
+                    final asset = filtered[index];
+
+                    return Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: const Color(0xFFE2E8F0)),
+                        boxShadow: const [
+                          BoxShadow(
+                            color: Color(0x040F172A),
+                            blurRadius: 6,
+                            offset: Offset(0, 2),
                           ),
-                        ),
-                        child: Text(
-                          asset.isSynced ? 'Synced' : 'Pending Sync',
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.bold,
-                            color: asset.isSynced ? const Color(0xFF047857) : const Color(0xFFB45309),
-                          ),
-                        ),
+                        ],
                       ),
-                      onTap: () async {
-                        final result = await Navigator.push<bool>(
-                          context,
-                          MaterialPageRoute(
-                            builder: (context) => InspectionWizardPage(
-                              project: widget.project,
-                              asset: asset,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          // Header: Asset Code + Condition badge
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      asset.name ?? asset.assetCode,
+                                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: Color(0xFF0F172A)),
+                                    ),
+                                    Text(
+                                      'Tag: ${asset.assetCode} • ${asset.assetTypeCode}',
+                                      style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              // Condition badge
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: _getConditionBgColor(asset.condition),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  (asset.condition ?? 'Good').toUpperCase(),
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.bold,
+                                    color: _getConditionTextColor(asset.condition),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+
+                          const SizedBox(height: 10),
+
+                          // Location & status info
+                          Row(
+                            children: [
+                              const Icon(Icons.location_on_outlined, size: 14, color: Color(0xFF94A3B8)),
+                              const SizedBox(width: 4),
+                              Expanded(
+                                child: Text(
+                                  'GPS: ${asset.latitude.toStringAsFixed(4)}, ${asset.longitude.toStringAsFixed(4)}',
+                                  style: const TextStyle(fontSize: 11.5, color: Color(0xFF64748B), fontFamily: 'monospace'),
+                                ),
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: asset.isSynced ? const Color(0xFFECFDF5) : const Color(0xFFFEF3C7),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  asset.isSynced ? 'Synced' : 'Local',
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w600,
+                                    color: asset.isSynced ? const Color(0xFF047857) : const Color(0xFFB45309),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+
+                          const Divider(height: 20, color: Color(0xFFF1F5F9)),
+
+                          // Action: Quick 1-Tap Inspect Button
+                          SizedBox(
+                            width: double.infinity,
+                            child: ElevatedButton.icon(
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: const Color(0xFFEAB308),
+                                foregroundColor: const Color(0xFF0F172A),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                padding: const EdgeInsets.symmetric(vertical: 9),
+                                elevation: 0,
+                              ),
+                              icon: const Icon(Icons.checklist, size: 18),
+                              label: const Text(
+                                'Inspect Asset',
+                                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                              ),
+                              onPressed: () async {
+                                final result = await Navigator.push<bool>(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (context) => InspectionWizardPage(
+                                      project: widget.project,
+                                      asset: asset,
+                                    ),
+                                  ),
+                                );
+                                if (result == true) {
+                                  _loadLocalAssets();
+                                }
+                              },
                             ),
                           ),
-                        );
-                        if (result == true) {
-                          _loadLocalAssets();
-                        }
-                      },
+                        ],
+                      ),
                     );
                   },
-                ),
+                );
+              }),
             ],
 
             // Tab 1: Inspection Reports List

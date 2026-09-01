@@ -12,7 +12,8 @@ import {
   Photo,
   VoiceNote,
   AIFlag,
-  ProjectOfficer
+  ProjectOfficer,
+  Task,
 } from '../../database/entities';
 import { SyncPushDto } from './dto/sync-push.dto';
 import { InjectQueue } from '@nestjs/bullmq';
@@ -298,12 +299,15 @@ export class SyncService {
   // Pull updates from server since lastSyncedAt
   async pull(lastSyncedAt?: string, user?: any): Promise<{
     projects: Project[];
+    assets: any[];
+    tasks: any[];
     assetTypes: AssetType[];
     surveyForms: SurveyForm[];
   }> {
     const filterDate = lastSyncedAt ? new Date(lastSyncedAt) : new Date(0);
 
     let projects: Project[] = [];
+    let assignedProjectIds: string[] = [];
 
     // Filter projects for field officers (non-admin, non-supervisor, non-manager)
     const isSpecialRole = user?.roles?.some((r: string) => ['admin', 'supervisor', 'manager'].includes(r));
@@ -313,7 +317,7 @@ export class SyncService {
       const assignments = await projectOfficerRepository.find({
         where: { officerId: user.id, isActive: true },
       });
-      const assignedProjectIds = assignments.map((a) => a.projectId);
+      assignedProjectIds = assignments.map((a) => a.projectId);
 
       if (assignedProjectIds.length > 0) {
         // Always return ALL assigned projects — don't filter by updatedAt.
@@ -330,6 +334,82 @@ export class SyncService {
       projects = await this.projectRepository.find({
         where: { updatedAt: MoreThan(filterDate) },
       });
+      assignedProjectIds = projects.map((p) => p.id);
+    }
+
+    // ── 2. Pull Assets for assigned projects ───────────────────────────────
+    let rawAssets: Asset[] = [];
+    if (isSpecialRole) {
+      rawAssets = await this.assetRepository.find({
+        relations: { assetType: true },
+        take: 500,
+      });
+    } else if (assignedProjectIds.length > 0) {
+      rawAssets = await this.assetRepository.find({
+        where: { projectId: In(assignedProjectIds) },
+        relations: { assetType: true },
+      });
+    }
+
+    const assets = rawAssets.map((asset) => {
+      let lat = 0.0;
+      let lng = 0.0;
+
+      if (asset.location) {
+        if (Array.isArray(asset.location.coordinates)) {
+          lng = Number(asset.location.coordinates[0]) || 0.0;
+          lat = Number(asset.location.coordinates[1]) || 0.0;
+        } else if (typeof asset.location === 'object') {
+          lat = Number(asset.location.latitude || asset.location.lat) || 0.0;
+          lng = Number(asset.location.longitude || asset.location.lng) || 0.0;
+        }
+      }
+
+      return {
+        id: asset.id,
+        assetCode: asset.assetCode,
+        assetTypeId: asset.assetTypeId,
+        assetTypeCode: asset.assetType?.code || 'POLE',
+        projectId: asset.projectId,
+        name: asset.name || asset.assetCode,
+        description: asset.description,
+        latitude: lat,
+        longitude: lng,
+        altitude: asset.altitudeM ? Number(asset.altitudeM) : null,
+        status: asset.status || 'active',
+        condition: asset.condition || 'good',
+        specifications: asset.specifications,
+        qrCodeData: asset.qrCodeData || asset.assetCode,
+        address: asset.address,
+        village: asset.village,
+        ward: asset.ward,
+        district: asset.district,
+        region: asset.region,
+        registeredAt: asset.registeredAt,
+      };
+    });
+
+    // ── 3. Pull Tasks for this officer or assigned projects ─────────────────
+    const taskRepository = this.dataSource.getRepository(Task);
+    let tasks: Task[] = [];
+    if (isSpecialRole) {
+      tasks = await taskRepository.find({
+        relations: { asset: { assetType: true }, project: true },
+        order: { createdAt: 'DESC' },
+        take: 200,
+      });
+    } else if (user) {
+      const taskQuery = taskRepository.createQueryBuilder('task')
+        .leftJoinAndSelect('task.asset', 'asset')
+        .leftJoinAndSelect('asset.assetType', 'assetType')
+        .leftJoinAndSelect('task.project', 'project')
+        .where('task.assignedToUserId = :userId', { userId: user.id });
+
+      if (assignedProjectIds.length > 0) {
+        taskQuery.orWhere('task.projectId IN (:...projectIds)', { projectIds: assignedProjectIds });
+      }
+
+      tasks = await taskQuery.orderBy('task.createdAt', 'DESC').getMany();
     }
 
     const assetTypes = await this.assetTypeRepository.find({
@@ -343,8 +423,11 @@ export class SyncService {
 
     return {
       projects,
+      assets,
+      tasks,
       assetTypes,
       surveyForms,
     };
   }
 }
+

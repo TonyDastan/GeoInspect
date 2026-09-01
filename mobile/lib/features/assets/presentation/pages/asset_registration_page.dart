@@ -1,15 +1,18 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:uuid/uuid.dart';
+import 'package:geolocator/geolocator.dart';
 import '../../../../core/database/app_database.dart';
 import '../../../../core/database/database_provider.dart';
 import 'qr_scanner_page.dart';
 import '../../../inspections/presentation/pages/ar_survey_page.dart';
 import '../../../../core/utils/map_tile_manager.dart';
 import '../../../../core/utils/local_with_fallback_tile_provider.dart';
+import '../../../../core/utils/live_location_puck.dart';
 
 class AssetRegistrationPage extends ConsumerStatefulWidget {
   final Project project;
@@ -40,6 +43,11 @@ class _AssetRegistrationPageState extends ConsumerState<AssetRegistrationPage> {
   final MapController _mapController = MapController();
   final _uuid = const Uuid();
 
+  // Live Real-Time GPS Tracking State (Google Maps / Bolt style)
+  Position? _livePosition;
+  double _liveHeading = 0.0;
+  StreamSubscription<Position>? _livePositionSub;
+
   // Offline maps status
   bool _useLocalTiles = false;
   String _tileUrlTemplate = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
@@ -49,6 +57,7 @@ class _AssetRegistrationPageState extends ConsumerState<AssetRegistrationPage> {
     super.initState();
     _setCentroidCenter();
     _checkOfflineMapStatus();
+    _startLiveGpsStream();
 
     // Setup focus node listeners to auto-select text
     _latFocusNode.addListener(() {
@@ -69,19 +78,9 @@ class _AssetRegistrationPageState extends ConsumerState<AssetRegistrationPage> {
     });
   }
 
-  Future<void> _checkOfflineMapStatus() async {
-    final hasTiles = await MapTileManager.hasOfflineTiles(widget.project.id);
-    if (hasTiles && mounted) {
-      final localPath = await MapTileManager.getOfflineTilePath(widget.project.id);
-      setState(() {
-        _useLocalTiles = true;
-        _tileUrlTemplate = localPath;
-      });
-    }
-  }
-
   @override
   void dispose() {
+    _livePositionSub?.cancel();
     _codeController.dispose();
     _nameController.dispose();
     _descriptionController.dispose();
@@ -91,6 +90,79 @@ class _AssetRegistrationPageState extends ConsumerState<AssetRegistrationPage> {
     _latFocusNode.dispose();
     _lngFocusNode.dispose();
     super.dispose();
+  }
+
+  Future<void> _startLiveGpsStream() async {
+    try {
+      bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!serviceEnabled) return;
+
+      LocationPermission permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+        if (permission == LocationPermission.denied) return;
+      }
+      if (permission == LocationPermission.deniedForever) return;
+
+      final initial = await Geolocator.getLastKnownPosition() ?? await Geolocator.getCurrentPosition();
+      if (mounted) {
+        setState(() {
+          _livePosition = initial;
+          _liveHeading = initial.heading;
+        });
+      }
+
+      _livePositionSub = Geolocator.getPositionStream(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          distanceFilter: 1,
+        ),
+      ).listen((pos) {
+        if (mounted) {
+          setState(() {
+            _livePosition = pos;
+            if (pos.heading > 0) _liveHeading = pos.heading;
+          });
+        }
+      });
+    } catch (e) {
+      debugPrint('Live GPS stream error in registration: $e');
+    }
+  }
+
+  void _snapToLiveGps() {
+    if (_livePosition != null) {
+      setState(() {
+        _selectedPosition = LatLng(_livePosition!.latitude, _livePosition!.longitude);
+        _latController.text = _livePosition!.latitude.toString();
+        _lngController.text = _livePosition!.longitude.toString();
+        _altController.text = _livePosition!.altitude.toString();
+      });
+      try {
+        _mapController.move(_selectedPosition, 16.5);
+      } catch (_) {}
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 2),
+          content: Text('Coordinates snapped to live GPS (±${_livePosition!.accuracy.toStringAsFixed(1)}m precision)'),
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Acquiring live GPS fix... Please wait.')),
+      );
+    }
+  }
+
+  Future<void> _checkOfflineMapStatus() async {
+    final hasTiles = await MapTileManager.hasOfflineTiles(widget.project.id);
+    if (hasTiles && mounted) {
+      final localPath = await MapTileManager.getOfflineTilePath(widget.project.id);
+      setState(() {
+        _useLocalTiles = true;
+        _tileUrlTemplate = localPath;
+      });
+    }
   }
 
   void _setCentroidCenter() {
@@ -394,42 +466,111 @@ class _AssetRegistrationPageState extends ConsumerState<AssetRegistrationPage> {
                       border: Border.all(color: const Color(0xFFE2E8F0)),
                     ),
                     clipBehavior: Clip.antiAlias,
-                    child: FlutterMap(
-                      mapController: _mapController,
-                      options: MapOptions(
-                        initialCenter: _selectedPosition,
-                        initialZoom: 14.0,
-                        onTap: (tapPosition, point) {
-                          setState(() {
-                            _selectedPosition = point;
-                            _latController.text = point.latitude.toString();
-                            _lngController.text = point.longitude.toString();
-                          });
-                        },
-                      ),
+                    child: Stack(
                       children: [
-                        TileLayer(
-                          urlTemplate: _tileUrlTemplate,
-                          tileProvider: _useLocalTiles
-                              ? LocalWithFallbackTileProvider(localPathTemplate: _tileUrlTemplate)
-                              : NetworkTileProvider(),
-                          userAgentPackageName: 'go.rea.geoinspect',
-                        ),
-                        MarkerLayer(
-                          markers: [
-                            Marker(
-                              point: _selectedPosition,
-                              width: 40,
-                              height: 40,
-                              child: const Icon(
-                                Icons.location_on,
-                                color: Colors.red,
-                                size: 36,
+                        FlutterMap(
+                          mapController: _mapController,
+                          options: MapOptions(
+                            initialCenter: _selectedPosition,
+                            initialZoom: 14.0,
+                            onTap: (tapPosition, point) {
+                              setState(() {
+                                _selectedPosition = point;
+                                _latController.text = point.latitude.toString();
+                                _lngController.text = point.longitude.toString();
+                              });
+                            },
+                          ),
+                          children: [
+                            TileLayer(
+                              urlTemplate: _tileUrlTemplate,
+                              tileProvider: _useLocalTiles
+                                  ? LocalWithFallbackTileProvider(localPathTemplate: _tileUrlTemplate)
+                                  : NetworkTileProvider(),
+                              userAgentPackageName: 'go.rea.geoinspect',
+                            ),
+                            // Live GPS Accuracy Halo Circle
+                            if (_livePosition != null)
+                              CircleLayer(
+                                circles: [
+                                  CircleMarker(
+                                    point: LatLng(_livePosition!.latitude, _livePosition!.longitude),
+                                    radius: _livePosition!.accuracy > 0 ? _livePosition!.accuracy : 8,
+                                    useRadiusInMeter: true,
+                                    color: const Color(0xFF2563EB).withOpacity(0.14),
+                                    borderColor: const Color(0xFF2563EB).withOpacity(0.4),
+                                    borderStrokeWidth: 1.5,
+                                  ),
+                                ],
                               ),
+                            MarkerLayer(
+                              markers: [
+                                // Selected Pinned Asset Pin
+                                Marker(
+                                  point: _selectedPosition,
+                                  width: 40,
+                                  height: 40,
+                                  child: const Icon(
+                                    Icons.location_on,
+                                    color: Colors.red,
+                                    size: 36,
+                                  ),
+                                ),
+                                // Live Location Blue Puck Marker (Google / Bolt style)
+                                if (_livePosition != null)
+                                  Marker(
+                                    point: LatLng(_livePosition!.latitude, _livePosition!.longitude),
+                                    width: 52,
+                                    height: 52,
+                                    child: LiveLocationPuck(
+                                      heading: _liveHeading,
+                                      size: 24,
+                                    ),
+                                  ),
+                              ],
                             ),
                           ],
                         ),
+                        // Quick Recenter button inside map
+                        Positioned(
+                          bottom: 8,
+                          right: 8,
+                          child: CircleAvatar(
+                            radius: 16,
+                            backgroundColor: Colors.white,
+                            child: IconButton(
+                              iconSize: 16,
+                              padding: EdgeInsets.zero,
+                              icon: const Icon(Icons.my_location, color: Color(0xFF2563EB)),
+                              onPressed: _snapToLiveGps,
+                            ),
+                          ),
+                        ),
                       ],
+                    ),
+                  ),
+
+                  const SizedBox(height: 10),
+
+                  // Snap to Live GPS Quick Action Button
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFF1D4ED8),
+                        side: const BorderSide(color: Color(0xFF93C5FD), width: 1.2),
+                        backgroundColor: const Color(0xFFEFF6FF),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 14),
+                      ),
+                      icon: const Icon(Icons.gps_fixed, size: 18),
+                      label: Text(
+                        _livePosition != null
+                            ? 'Snap to My Live Location (±${_livePosition!.accuracy.toStringAsFixed(1)}m)'
+                            : 'Acquiring Live GPS Fix...',
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                      ),
+                      onPressed: _livePosition != null ? _snapToLiveGps : null,
                     ),
                   ),
                   const SizedBox(height: 16),

@@ -14,6 +14,7 @@ class _QrScannerPageState extends State<QrScannerPage> {
   MobileScannerController? _controller;
   bool _hasScanned = false;
   String? _scannedValue;
+  bool _torchOn = false;
 
   /// Camera QR scanning only works on Android and iOS.
   bool get _isScannerSupported {
@@ -58,16 +59,12 @@ class _QrScannerPageState extends State<QrScannerPage> {
             ? [
                 // Flash toggle
                 IconButton(
-                  tooltip: 'Toggle Flash',
-                  icon: ValueListenableBuilder(
-                    valueListenable: _controller!,
-                    builder: (_, state, __) => Icon(
-                      state.torchState == TorchState.on
-                          ? Icons.flash_on
-                          : Icons.flash_off,
-                    ),
-                  ),
-                  onPressed: () => _controller?.toggleTorch(),
+                  tooltip: _torchOn ? 'Flash Off' : 'Flash On',
+                  icon: Icon(_torchOn ? Icons.flash_on : Icons.flash_off),
+                  onPressed: () {
+                    _controller?.toggleTorch();
+                    setState(() => _torchOn = !_torchOn);
+                  },
                 ),
                 // Camera flip
                 IconButton(

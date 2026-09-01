@@ -21,10 +21,9 @@ class _ProjectsListPageState extends ConsumerState<ProjectsListPage> {
   @override
   void initState() {
     super.initState();
-    // Silently pull newly assigned projects on every page open.
-    // This ensures a newly assigned officer sees their projects immediately
-    // without waiting for a manual sync.
+    // Silently pull and refresh newly assigned projects on every page open.
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      ref.read(projectsProvider.notifier).loadProjects(sync: true);
       ref.read(syncProvider.notifier).pullOnly();
     });
   }
@@ -123,6 +122,7 @@ class _ProjectsListPageState extends ConsumerState<ProjectsListPage> {
   Widget build(BuildContext context) {
     ref.listen<SyncStatus>(syncProvider, (previous, next) {
       if (next == SyncStatus.success) {
+        ref.read(projectsProvider.notifier).loadProjects(sync: false);
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Sync completed successfully!'),

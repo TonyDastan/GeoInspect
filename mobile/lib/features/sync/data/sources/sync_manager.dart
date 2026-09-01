@@ -318,9 +318,11 @@ class SyncManager {
 
       if (response.statusCode == 200) {
         final data = response.data;
-        final projectsData = data['projects'] as List<dynamic>;
+        final projectsData = (data['projects'] as List<dynamic>?) ?? [];
+        final assetsData = (data['assets'] as List<dynamic>?) ?? [];
+        final tasksData = (data['tasks'] as List<dynamic>?) ?? [];
 
-        // Map pulled projects to Drift projects companions
+        // 1. Map pulled projects to Drift projects companions
         final List<ProjectsCompanion> projectCompanions = projectsData.map((json) {
           String? boundaryJsonStr;
           if (json['boundary'] != null) {
@@ -338,23 +340,81 @@ class SyncManager {
           );
         }).toList();
 
-        // Write delta projects to SQLite
-        if (projectCompanions.isNotEmpty) {
-          await _db.batch((batch) {
+        // 2. Map pulled assets (Poles, Transformers, etc.) to Drift LocalAssets
+        final List<LocalAssetsCompanion> assetCompanions = assetsData.map((json) {
+          String? specsJson;
+          if (json['specifications'] != null) {
+            specsJson = jsonEncode(json['specifications']);
+          }
+          return LocalAssetsCompanion(
+            id: Value(json['id']),
+            assetCode: Value(json['assetCode'] ?? ''),
+            assetTypeCode: Value(json['assetTypeCode'] ?? 'POLE'),
+            projectId: Value(json['projectId']),
+            name: Value(json['name']),
+            description: Value(json['description']),
+            latitude: Value((json['latitude'] as num?)?.toDouble() ?? 0.0),
+            longitude: Value((json['longitude'] as num?)?.toDouble() ?? 0.0),
+            altitude: Value((json['altitude'] as num?)?.toDouble()),
+            status: Value(json['status'] ?? 'active'),
+            condition: Value(json['condition'] ?? 'good'),
+            specificationsJson: Value(specsJson),
+            qrCodeData: Value(json['qrCodeData']),
+            isSynced: const Value(true),
+            syncedAt: Value(DateTime.now()),
+          );
+        }).toList();
+
+        // 3. Map pulled tasks to Drift LocalTasks
+        final List<LocalTasksCompanion> taskCompanions = tasksData.map((json) {
+          return LocalTasksCompanion(
+            id: Value(json['id']),
+            projectId: Value(json['projectId'] ?? ''),
+            assignedToUserId: Value(json['assignedToUserId'] ?? ''),
+            title: Value(json['title'] ?? 'Task'),
+            description: Value(json['description']),
+            taskType: Value(json['taskType'] ?? 'inspection'),
+            assetId: Value(json['assetId']),
+            priority: Value(json['priority'] ?? 'normal'),
+            status: Value(json['status'] ?? 'pending'),
+            dueDate: Value(json['dueDate'] != null ? DateTime.tryParse(json['dueDate']) : null),
+            notes: Value(json['notes']),
+            isSynced: const Value(true),
+            createdAt: Value(DateTime.tryParse(json['createdAt'] ?? '') ?? DateTime.now()),
+          );
+        }).toList();
+
+        // Write to SQLite inside batch
+        await _db.batch((batch) {
+          if (projectCompanions.isNotEmpty) {
             batch.insertAll(
               _db.projects,
               projectCompanions,
               mode: InsertMode.insertOrReplace,
             );
-          });
-        }
+          }
+          if (assetCompanions.isNotEmpty) {
+            batch.insertAll(
+              _db.localAssets,
+              assetCompanions,
+              mode: InsertMode.insertOrReplace,
+            );
+          }
+          if (taskCompanions.isNotEmpty) {
+            batch.insertAll(
+              _db.localTasks,
+              taskCompanions,
+              mode: InsertMode.insertOrReplace,
+            );
+          }
+        });
 
         // Save last synced timestamp in secure storage
         await _secureStorage.write(
           key: 'last_synced_at',
           value: DateTime.now().toIso8601String(),
         );
-        debugPrint('Delta pull completed. Received ${projectsData.length} updated projects.');
+        debugPrint('Delta pull completed. Received ${projectsData.length} projects, ${assetsData.length} assets, ${tasksData.length} tasks.');
       }
     } on DioException catch (e) {
       debugPrint('❌ Pull delta DioException — Status: ${e.response?.statusCode}');
@@ -362,6 +422,7 @@ class SyncManager {
       rethrow;
     }
   }
+
 
   // Upload unsynced GPS points, grouped as tracks
   Future<void> _uploadUnsyncedTracks() async {

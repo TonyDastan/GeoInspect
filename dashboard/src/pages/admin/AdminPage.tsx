@@ -723,6 +723,15 @@ export default function AdminPage() {
                 </span>
               </div>
             </div>
+
+            {/* Shortcut to Asset Register */}
+            <a
+              href="/assets"
+              className="mt-4 flex items-center justify-center gap-2 w-full py-2.5 bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs rounded-xl transition-all shadow-sm shadow-amber-500/20"
+            >
+              <Database className="w-4 h-4" />
+              Open Asset Register — Define Poles &amp; Transformers
+            </a>
           </div>
         </div>
       </div>

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useNavigate, Navigate } from 'react-router-dom';
+import { Navigate } from 'react-router-dom';
 import { useAuthStore } from '../../store/auth.store';
 import { apiClient } from '../../api/client';
 import { 
@@ -9,15 +9,10 @@ import {
   AlertCircle, 
   Eye, 
   EyeOff, 
-  WifiOff, 
-  Map, 
-  Cpu, 
-  ShieldCheck,
   ArrowRight
 } from 'lucide-react';
 
 export default function LoginPage() {
-  const navigate = useNavigate();
   const loginFn = useAuthStore((state) => state.login);
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
   const [username, setUsername] = useState('');

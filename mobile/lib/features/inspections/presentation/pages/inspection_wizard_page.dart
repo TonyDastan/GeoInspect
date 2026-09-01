@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
@@ -5,6 +7,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:uuid/uuid.dart';
 import 'package:audioplayers/audioplayers.dart';
+import 'package:drift/drift.dart' hide Column;
+import 'package:geolocator/geolocator.dart';
 import '../../../../core/database/app_database.dart';
 import '../../../../core/database/database_provider.dart';
 import '../../data/models/survey_form_field_model.dart';
@@ -13,6 +17,7 @@ import 'camera_capture_page.dart';
 import 'ar_survey_page.dart';
 import '../../../../core/utils/map_tile_manager.dart';
 import '../../../../core/utils/local_with_fallback_tile_provider.dart';
+import '../../../../core/utils/live_location_puck.dart';
 
 class InspectionWizardPage extends ConsumerStatefulWidget {
   final Project project;
@@ -49,6 +54,15 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
   final _descriptionController = TextEditingController();
   String _selectedCondition = 'good';
 
+  // Target Asset State
+  LocalAsset? _selectedAsset;
+  List<LocalAsset> _availableAssets = [];
+  bool _loadingAssets = true;
+
+  // Future Recommendations state
+  String _recommendationAction = 'none';
+  final _recommendationNotesController = TextEditingController();
+
   // Dynamic responses state
   final Map<String, dynamic> _dynamicFieldValues = {};
 
@@ -61,6 +75,11 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
   String? _currentlyPlayingPath;
   bool _isUiPlaying = false;
 
+  // Live Real-Time GPS Tracking State (Google Maps / Bolt style)
+  Position? _livePosition;
+  double _liveHeading = 0.0;
+  StreamSubscription<Position>? _livePositionSub;
+
   // Offline maps status
   bool _useLocalTiles = false;
   String _tileUrlTemplate = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
@@ -71,9 +90,15 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
   @override
   void initState() {
     super.initState();
+    _selectedAsset = widget.asset;
     _setCentroidCenter();
     _loadSurveyFields();
+    _loadAvailableAssets();
     _checkOfflineMapStatus();
+    _startLiveGpsStream();
+    if (widget.asset != null) {
+      _onAssetSelected(widget.asset);
+    }
 
     // Setup focus node listeners to auto-select text
     _latFocusNode.addListener(() {
@@ -94,6 +119,132 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
     });
   }
 
+  Future<void> _startLiveGpsStream() async {
+    try {
+      bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!serviceEnabled) return;
+
+      LocationPermission permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+        if (permission == LocationPermission.denied) return;
+      }
+      if (permission == LocationPermission.deniedForever) return;
+
+      final initial = await Geolocator.getLastKnownPosition() ?? await Geolocator.getCurrentPosition();
+      if (mounted) {
+        setState(() {
+          _livePosition = initial;
+          _liveHeading = initial.heading;
+        });
+      }
+
+      _livePositionSub = Geolocator.getPositionStream(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          distanceFilter: 1,
+        ),
+      ).listen((pos) {
+        if (mounted) {
+          setState(() {
+            _livePosition = pos;
+            if (pos.heading > 0) _liveHeading = pos.heading;
+          });
+        }
+      });
+    } catch (e) {
+      debugPrint('Live GPS stream error in wizard: $e');
+    }
+  }
+
+  void _snapToLiveGps() {
+    if (_livePosition != null) {
+      setState(() {
+        _inspectedPosition = LatLng(_livePosition!.latitude, _livePosition!.longitude);
+        _latController.text = _livePosition!.latitude.toString();
+        _lngController.text = _livePosition!.longitude.toString();
+        _altController.text = _livePosition!.altitude.toString();
+        _accuracyController.text = _livePosition!.accuracy.toString();
+      });
+      try {
+        _mapController.move(_inspectedPosition, 16.5);
+      } catch (_) {}
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 2),
+          content: Text('Coordinates snapped to live GPS (±${_livePosition!.accuracy.toStringAsFixed(1)}m precision)'),
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Acquiring live GPS fix... Please wait.')),
+      );
+    }
+  }
+
+  Future<void> _loadAvailableAssets() async {
+    try {
+      final db = ref.read(databaseProvider);
+      final assets = await (db.select(db.localAssets)
+            ..where((tbl) => tbl.projectId.equals(widget.project.id)))
+          .get();
+      if (mounted) {
+        setState(() {
+          _availableAssets = assets;
+          _loadingAssets = false;
+        });
+        if (_selectedAsset == null && widget.asset != null) {
+          _onAssetSelected(widget.asset);
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _loadingAssets = false);
+      }
+    }
+  }
+
+  void _onAssetSelected(LocalAsset? asset) {
+    setState(() {
+      _selectedAsset = asset;
+      if (asset != null) {
+        _inspectedPosition = LatLng(asset.latitude, asset.longitude);
+        _latController.text = asset.latitude.toString();
+        _lngController.text = asset.longitude.toString();
+        _altController.text = asset.altitude?.toString() ?? '0.0';
+        _accuracyController.text = '5.0';
+        _selectedCondition = asset.condition ?? 'good';
+        
+        final nameDisplay = (asset.name != null && asset.name!.isNotEmpty) ? asset.name! : asset.assetCode;
+        _titleController.text = 'Inspection: $nameDisplay';
+        
+        if (asset.description != null && asset.description!.isNotEmpty && _descriptionController.text.isEmpty) {
+          _descriptionController.text = asset.description!;
+        }
+
+        // Auto-populate dynamic field values if pre-defined specifications exist
+        if (asset.specificationsJson != null && asset.specificationsJson!.isNotEmpty) {
+          try {
+            final specs = jsonDecode(asset.specificationsJson!);
+            if (specs is Map<String, dynamic>) {
+              specs.forEach((k, v) {
+                if (v != null) {
+                  _dynamicFieldValues[k] = v;
+                }
+              });
+            }
+          } catch (_) {}
+        }
+      }
+    });
+    _loadSurveyFields();
+    try {
+      if (asset != null) {
+        _mapController.move(LatLng(asset.latitude, asset.longitude), 16.0);
+      }
+    } catch (_) {}
+  }
+
   Future<void> _checkOfflineMapStatus() async {
     final hasTiles = await MapTileManager.hasOfflineTiles(widget.project.id);
     if (hasTiles && mounted) {
@@ -107,12 +258,14 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
 
   @override
   void dispose() {
+    _livePositionSub?.cancel();
     _latController.dispose();
     _lngController.dispose();
     _altController.dispose();
     _accuracyController.dispose();
     _titleController.dispose();
     _descriptionController.dispose();
+    _recommendationNotesController.dispose();
     _latFocusNode.dispose();
     _lngFocusNode.dispose();
     _uiAudioPlayer.dispose();
@@ -120,17 +273,16 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
   }
 
   void _setCentroidCenter() {
-    if (widget.asset != null) {
+    final target = _selectedAsset ?? widget.asset;
+    if (target != null) {
       setState(() {
-        _inspectedPosition = LatLng(widget.asset!.latitude, widget.asset!.longitude);
-        _latController.text = widget.asset!.latitude.toString();
-        _lngController.text = widget.asset!.longitude.toString();
-        _altController.text = widget.asset!.altitude?.toString() ?? '0.0';
+        _inspectedPosition = LatLng(target.latitude, target.longitude);
+        _latController.text = target.latitude.toString();
+        _lngController.text = target.longitude.toString();
+        _altController.text = target.altitude?.toString() ?? '0.0';
         _accuracyController.text = '5.0';
       });
     } else if (widget.project.boundaryJson != null) {
-      // Parse boundary fallback similar to asset picker
-      // (Simplified: Dodoma default or centroids)
       _latController.text = _inspectedPosition.latitude.toString();
       _lngController.text = _inspectedPosition.longitude.toString();
       _altController.text = '0.0';
@@ -139,7 +291,8 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
   }
 
   void _loadSurveyFields() {
-    final assetType = widget.asset?.assetTypeCode ?? 'GENERIC';
+    final assetType = (_selectedAsset?.assetTypeCode ?? widget.asset?.assetTypeCode ?? 'GENERIC').toUpperCase();
+
     
     // Define standard Swahili field templates for offline mode
     if (assetType == 'POLE') {
@@ -261,6 +414,14 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
       final db = ref.read(databaseProvider);
       final recordId = _uuid.v4(); // Unique generated offline ID
 
+      // Build full description including recommendations
+      String fullDescription = _descriptionController.text.trim();
+      if (_recommendationAction != 'none' || _recommendationNotesController.text.trim().isNotEmpty) {
+        final recNote = _recommendationNotesController.text.trim();
+        final recText = '\n[Future Recommendation: ${_recommendationAction.replaceAll('_', ' ').toUpperCase()}${recNote.isNotEmpty ? ' - $recNote' : ''}]';
+        fullDescription = fullDescription.isEmpty ? recText.trim() : '$fullDescription$recText';
+      }
+
       // Create LocalInspection row
       final localInspection = LocalInspection(
         id: recordId,
@@ -270,7 +431,7 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
         title: _titleController.text.trim().isEmpty 
             ? 'Inspection: ${widget.asset?.assetCode ?? widget.project.name}' 
             : _titleController.text.trim(),
-        description: _descriptionController.text.trim().isEmpty ? null : _descriptionController.text.trim(),
+        description: fullDescription.isEmpty ? null : fullDescription,
         overallCondition: _selectedCondition,
         latitude: double.parse(_latController.text),
         longitude: double.parse(_lngController.text),
@@ -284,6 +445,19 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
 
       // Save inspection to SQLite
       await db.into(db.localInspections).insert(localInspection);
+
+      // Save recommendation as a survey response row
+      if (_recommendationAction != 'none') {
+        final recResponse = LocalSurveyResponse(
+          id: _uuid.v4(),
+          recordId: recordId,
+          fieldKey: 'future_recommendation_action',
+          responseText: _recommendationAction,
+          responseNumber: null,
+          responseBoolean: null,
+        );
+        await db.into(db.localSurveyResponses).insert(recResponse);
+      }
 
       // Create nested LocalSurveyResponse rows
       for (final field in _surveyFields) {
@@ -340,10 +514,25 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
         await db.into(db.localVoiceNotes).insert(localAudio);
       }
 
+      // Update LocalAsset condition and status in local SQLite database
+      if (widget.asset != null) {
+        String newStatus = 'active';
+        if (_selectedCondition == 'critical' || _selectedCondition == 'poor' || _recommendationAction == 'urgent_repair' || _recommendationAction == 'replacement_required') {
+          newStatus = 'maintenance_required';
+        }
+        await (db.update(db.localAssets)..where((t) => t.id.equals(widget.asset!.id))).write(
+          LocalAssetsCompanion(
+            condition: Value(_selectedCondition),
+            status: Value(newStatus),
+            isSynced: const Value(false), // queue for sync push
+          ),
+        );
+      }
+
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Inspection saved successfully on your device!'),
+            content: Text('Inspection & recommendations saved offline!'),
             backgroundColor: Colors.green,
           ),
         );
@@ -358,6 +547,7 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
       );
     }
   }
+
 
   Widget _buildSectionCard({required String title, required IconData icon, required List<Widget> children}) {
     return Container(
@@ -438,6 +628,128 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              // Section 0: Select Target Asset (Poles / Transformers Dropdown)
+              _buildSectionCard(
+                title: 'Target Asset (Pole / Transformer)',
+                icon: Icons.electric_bolt_outlined,
+                children: [
+                  if (_loadingAssets)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 8),
+                      child: Row(
+                        children: [
+                          SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
+                          SizedBox(width: 8),
+                          Text('Loading project assets...', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                        ],
+                      ),
+                    )
+                  else
+                    DropdownButtonFormField<String>(
+                      initialValue: _selectedAsset?.id,
+                      isExpanded: true,
+                      style: const TextStyle(color: Color(0xFF0F172A), fontSize: 13.5),
+                      decoration: _buildInputDecoration(
+                        labelText: 'Select Assigned Pole / Transformer*',
+                        prefixIcon: const Icon(Icons.hub_outlined, color: Color(0xFFEAB308), size: 20),
+                      ),
+                      items: [
+                        const DropdownMenuItem<String>(
+                          value: null,
+                          child: Text(
+                            '-- General / New Inspection (No Asset Linked) --',
+                            style: TextStyle(color: Color(0xFF64748B), fontStyle: FontStyle.italic),
+                          ),
+                        ),
+                        ..._availableAssets.map((asset) {
+                          final nameStr = asset.name != null && asset.name != asset.assetCode ? ' — ${asset.name}' : '';
+                          return DropdownMenuItem<String>(
+                            value: asset.id,
+                            child: Text(
+                              '[${asset.assetTypeCode}] ${asset.assetCode}$nameStr',
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                          );
+                        }),
+                      ],
+                      onChanged: (val) {
+                        if (val == null) {
+                          _onAssetSelected(null);
+                        } else {
+                          final asset = _availableAssets.firstWhere((a) => a.id == val);
+                          _onAssetSelected(asset);
+                        }
+                      },
+                    ),
+
+                  if (_selectedAsset != null) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFEF9C3),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFFFDE047)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                _selectedAsset!.name ?? _selectedAsset!.assetCode,
+                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: Color(0xFF713F12)),
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFEAB308),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  _selectedAsset!.assetTypeCode,
+                                  style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Color(0xFF713F12)),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            'Tag Code: ${_selectedAsset!.assetCode} • Baseline Condition: ${(_selectedAsset!.condition ?? "Good").toUpperCase()}',
+                            style: const TextStyle(fontSize: 12, color: Color(0xFF854D0E)),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Assigned Target GPS: ${_selectedAsset!.latitude.toStringAsFixed(6)}, ${_selectedAsset!.longitude.toStringAsFixed(6)} (Alt: ${_selectedAsset!.altitude ?? 0}m)',
+                            style: const TextStyle(fontSize: 11, color: Color(0xFFA16207), fontFamily: 'monospace'),
+                          ),
+                          if (_selectedAsset!.description != null && _selectedAsset!.description!.isNotEmpty) ...[
+                            const SizedBox(height: 6),
+                            Text(
+                              'Supervisor Notes: ${_selectedAsset!.description}',
+                              style: const TextStyle(fontSize: 11.5, fontStyle: FontStyle.italic, color: Color(0xFF854D0E)),
+                            ),
+                          ],
+                          const SizedBox(height: 8),
+                          Row(
+                            children: const [
+                              Icon(Icons.check_circle_outline, size: 14, color: Color(0xFF854D0E)),
+                              SizedBox(width: 4),
+                              Text(
+                                'Pre-defined specs loaded. Complete verification checklist below.',
+                                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Color(0xFF854D0E)),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+
               // Section 1: General Details
               _buildSectionCard(
                 title: 'General Report Details',
@@ -457,8 +769,8 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
                     maxLines: 3,
                     style: const TextStyle(color: Color(0xFF0F172A), fontSize: 14),
                     decoration: _buildInputDecoration(
-                      labelText: 'Description / Additional Notes',
-                      hintText: 'Describe the general condition or recommendations...',
+                      labelText: 'Description / Observations',
+                      hintText: 'Describe physical condition or key observations...',
                     ),
                   ),
                   const SizedBox(height: 16),
@@ -467,10 +779,10 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
                     style: const TextStyle(color: Color(0xFF0F172A), fontSize: 14),
                     decoration: _buildInputDecoration(labelText: 'Overall Condition*'),
                     items: const [
-                      DropdownMenuItem(value: 'good', child: Text('Good')),
-                      DropdownMenuItem(value: 'fair', child: Text('Fair')),
-                      DropdownMenuItem(value: 'poor', child: Text('Poor')),
-                      DropdownMenuItem(value: 'critical', child: Text('Critical')),
+                      DropdownMenuItem(value: 'good', child: Text('Good (Operational)')),
+                      DropdownMenuItem(value: 'fair', child: Text('Fair (Minor Wear)')),
+                      DropdownMenuItem(value: 'poor', child: Text('Poor (Maintenance Needed)')),
+                      DropdownMenuItem(value: 'critical', child: Text('Critical (Hazard / Failure)')),
                     ],
                     onChanged: (val) {
                       if (val != null) setState(() => _selectedCondition = val);
@@ -485,6 +797,43 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
                 icon: Icons.checklist_outlined,
                 children: [
                   _buildDynamicFieldsList(),
+                ],
+              ),
+
+              // Section 3: Future Recommendations & Maintenance Actions
+              _buildSectionCard(
+                title: 'Future Recommendations & Action',
+                icon: Icons.lightbulb_outline,
+                children: [
+                  DropdownButtonFormField<String>(
+                    value: _recommendationAction,
+                    style: const TextStyle(color: Color(0xFF0F172A), fontSize: 14),
+                    decoration: _buildInputDecoration(
+                      labelText: 'Recommended Next Action',
+                      prefixIcon: const Icon(Icons.build_outlined, size: 18, color: Color(0xFFEAB308)),
+                    ),
+                    items: const [
+                      DropdownMenuItem(value: 'none', child: Text('No Action Required (Normal)')),
+                      DropdownMenuItem(value: 'routine_maintenance', child: Text('Routine Maintenance')),
+                      DropdownMenuItem(value: 'vegetation_clearance', child: Text('Vegetation Clearance / Tree Trimming')),
+                      DropdownMenuItem(value: 'urgent_repair', child: Text('Urgent Repair Required')),
+                      DropdownMenuItem(value: 'replacement_required', child: Text('Asset Replacement Required')),
+                      DropdownMenuItem(value: 'retensioning', child: Text('Line Re-tensioning / Realignment')),
+                    ],
+                    onChanged: (val) {
+                      if (val != null) setState(() => _recommendationAction = val);
+                    },
+                  ),
+                  const SizedBox(height: 14),
+                  TextFormField(
+                    controller: _recommendationNotesController,
+                    maxLines: 2,
+                    style: const TextStyle(color: Color(0xFF0F172A), fontSize: 14),
+                    decoration: _buildInputDecoration(
+                      labelText: 'Action Details & Recommendations',
+                      hintText: 'e.g. Replace damaged insulator during next scheduled round...',
+                    ),
+                  ),
                 ],
               ),
 
@@ -649,49 +998,118 @@ class _InspectionWizardPageState extends ConsumerState<InspectionWizardPage> {
                 icon: Icons.gps_fixed_outlined,
                 children: [
                   Container(
-                    height: 180,
+                    height: 200,
                     width: double.infinity,
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(color: const Color(0xFFE2E8F0)),
                     ),
                     clipBehavior: Clip.antiAlias,
-                    child: FlutterMap(
-                      mapController: _mapController,
-                      options: MapOptions(
-                        initialCenter: _inspectedPosition,
-                        initialZoom: 14.0,
-                        onTap: (tapPosition, point) {
-                          setState(() {
-                            _inspectedPosition = point;
-                            _latController.text = point.latitude.toString();
-                            _lngController.text = point.longitude.toString();
-                          });
-                        },
-                      ),
+                    child: Stack(
                       children: [
-                        TileLayer(
-                          urlTemplate: _tileUrlTemplate,
-                          tileProvider: _useLocalTiles
-                              ? LocalWithFallbackTileProvider(localPathTemplate: _tileUrlTemplate)
-                              : NetworkTileProvider(),
-                          userAgentPackageName: 'go.rea.geoinspect',
-                        ),
-                        MarkerLayer(
-                          markers: [
-                            Marker(
-                              point: _inspectedPosition,
-                              width: 40,
-                              height: 40,
-                              child: const Icon(
-                                Icons.location_on,
-                                color: Colors.red,
-                                size: 36,
+                        FlutterMap(
+                          mapController: _mapController,
+                          options: MapOptions(
+                            initialCenter: _inspectedPosition,
+                            initialZoom: 14.0,
+                            onTap: (tapPosition, point) {
+                              setState(() {
+                                _inspectedPosition = point;
+                                _latController.text = point.latitude.toString();
+                                _lngController.text = point.longitude.toString();
+                              });
+                            },
+                          ),
+                          children: [
+                            TileLayer(
+                              urlTemplate: _tileUrlTemplate,
+                              tileProvider: _useLocalTiles
+                                  ? LocalWithFallbackTileProvider(localPathTemplate: _tileUrlTemplate)
+                                  : NetworkTileProvider(),
+                              userAgentPackageName: 'go.rea.geoinspect',
+                            ),
+                            // Live GPS Accuracy Halo Circle
+                            if (_livePosition != null)
+                              CircleLayer(
+                                circles: [
+                                  CircleMarker(
+                                    point: LatLng(_livePosition!.latitude, _livePosition!.longitude),
+                                    radius: _livePosition!.accuracy > 0 ? _livePosition!.accuracy : 8,
+                                    useRadiusInMeter: true,
+                                    color: const Color(0xFF2563EB).withOpacity(0.14),
+                                    borderColor: const Color(0xFF2563EB).withOpacity(0.4),
+                                    borderStrokeWidth: 1.5,
+                                  ),
+                                ],
                               ),
+                            MarkerLayer(
+                              markers: [
+                                // Selected / Inspected Location Target Pin
+                                Marker(
+                                  point: _inspectedPosition,
+                                  width: 40,
+                                  height: 40,
+                                  child: const Icon(
+                                    Icons.location_on,
+                                    color: Colors.red,
+                                    size: 36,
+                                  ),
+                                ),
+                                // Live Location Blue Puck Marker (Google / Bolt style)
+                                if (_livePosition != null)
+                                  Marker(
+                                    point: LatLng(_livePosition!.latitude, _livePosition!.longitude),
+                                    width: 52,
+                                    height: 52,
+                                    child: LiveLocationPuck(
+                                      heading: _liveHeading,
+                                      size: 24,
+                                    ),
+                                  ),
+                              ],
                             ),
                           ],
                         ),
+                        // Quick Recenter button inside map
+                        Positioned(
+                          bottom: 8,
+                          right: 8,
+                          child: CircleAvatar(
+                            radius: 16,
+                            backgroundColor: Colors.white,
+                            child: IconButton(
+                              iconSize: 16,
+                              padding: EdgeInsets.zero,
+                              icon: const Icon(Icons.my_location, color: Color(0xFF2563EB)),
+                              onPressed: _snapToLiveGps,
+                            ),
+                          ),
+                        ),
                       ],
+                    ),
+                  ),
+
+                  const SizedBox(height: 10),
+
+                  // Snap to Live GPS Quick Action Button
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFF1D4ED8),
+                        side: const BorderSide(color: Color(0xFF93C5FD), width: 1.2),
+                        backgroundColor: const Color(0xFFEFF6FF),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 14),
+                      ),
+                      icon: const Icon(Icons.gps_fixed, size: 18),
+                      label: Text(
+                        _livePosition != null
+                            ? 'Snap to My Live Location (±${_livePosition!.accuracy.toStringAsFixed(1)}m)'
+                            : 'Acquiring Live GPS Fix...',
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                      ),
+                      onPressed: _livePosition != null ? _snapToLiveGps : null,
                     ),
                   ),
                   const SizedBox(height: 16),

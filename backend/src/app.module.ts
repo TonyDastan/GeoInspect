@@ -25,6 +25,7 @@ import { BullModule } from '@nestjs/bullmq';
 import { ValidationModule } from './modules/validation/validation.module';
 import { ReportsModule } from './modules/reports/reports.module';
 import { TracksModule } from './modules/tracks/tracks.module';
+import { TasksModule } from './modules/tasks/tasks.module';
 
 @Module({
   imports: [
@@ -69,6 +70,7 @@ import { TracksModule } from './modules/tracks/tracks.module';
     ValidationModule,
     ReportsModule,
     TracksModule,
+    TasksModule,
     ThrottlerModule.forRoot([{
       ttl: 60000,
       limit: 100,
