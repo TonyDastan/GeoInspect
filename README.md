@@ -582,9 +582,3 @@ chore:    Build process or tooling changes
 ```
 
 ---
-
-## License
-
-This project is proprietary and confidential. Unauthorised copying, distribution, or use is strictly prohibited.
-
-© 2026 Rural Energy Agency (REA) Tanzania. All rights reserved.
